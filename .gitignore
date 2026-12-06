@@ -1,0 +1,7 @@
+config.json
+clips/
+cctv_daemon
+*.mp4
+*.jpg
+*.log
+__pycache__/

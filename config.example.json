@@ -1,0 +1,15 @@
+{
+  "bot_token": "YOUR_TELEGRAM_BOT_TOKEN",
+  "chat_id": "YOUR_TELEGRAM_CHAT_ID",
+  "clips_dir": "/home/phablet/cam/clips",
+  "max_clips": 200,
+  "web_port": 8080,
+  "sensitivity": "medium",
+  "clip_seconds": 10,
+  "daily_summary_hour": 22,
+  "home_ip": "192.168.1.100",
+  "presence_enabled": true,
+  "camera_id": 0,
+  "flash_on": false,
+  "rotation": 0
+}
