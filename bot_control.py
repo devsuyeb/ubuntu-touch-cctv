@@ -8,7 +8,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -55,20 +55,47 @@ def build_keyboard(cfg: dict) -> str:
     armed = is_daemon_running()
     pres = cfg.get("presence_enabled", False)
     cam_names = {0: "Main", 1: "Front", 2: "Wide"}
-    cam_label = cam_names.get(cfg.get("camera_id", 0), "Main")
+    lens = cam_names.get(cfg.get("camera_id", 0), "Main")
     kb = {
         "keyboard": [
             [
                 {"text": f"📹 CCTV: {'ON 🟢' if armed else 'OFF ⚪'}"},
-                {"text": f"🏠 Home Detect: {'ON 🟢' if pres else 'OFF ⚪'}"},
+                {"text": f"🏠 Home: {'ON 🟢' if pres else 'OFF ⚪'}"},
             ],
-            [{"text": "📸 Snap"}, {"text": "🎞️ Latest Clip"}],
-            [{"text": f"📷 Cam: {cam_label}"}, {"text": "📊 Status Report"}],
+            [{"text": "📸 Snap"}, {"text": "🎞️ Latest"}],
+            [{"text": "📅 Browse"}, {"text": f"📷 Lens: {lens}"}],
+            [{"text": "📊 Status"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
     }
     return json.dumps(kb)
+
+
+def build_status_text(cfg: dict) -> str:
+    clips_dir = Path(cfg["clips_dir"])
+    running = "ACTIVE 🟢" if is_daemon_running() else "INACTIVE ⚪"
+    clips = list_clips(clips_dir)
+    free_gb = shutil.disk_usage(clips_dir).free / (1024 ** 3)
+    cap, temp, charger = read_battery_info()
+    cam_names = {0: "Main", 1: "Front", 2: "Wide"}
+    lens = cam_names.get(cfg.get("camera_id", 0), "Main")
+    return (
+        f"Home Cam Status\n"
+        f"CCTV: {running}\n"
+        f"Home Detect: {'ON 🟢' if cfg.get('presence_enabled') else 'OFF ⚪'}\n"
+        f"Lens: {lens}\n"
+        f"Clip: {cfg.get('clip_seconds', 30)}s\n"
+        f"Clips: {len(clips)}\n"
+        f"Free: {free_gb:.1f} GB\n"
+        f"Battery: {cap}%\n"
+        f"Temp: {temp}°C\n"
+        f"Charger: {charger}"
+    )
+
+
+def send_dashboard(token: str, chat_id: str, cfg: dict, msg_id: int | None = None) -> None:
+    send_menu_msg(token, chat_id, build_status_text(cfg), cfg)
 
 
 def send_menu_msg(token: str, chat_id: str, text: str, cfg: dict) -> None:
@@ -77,6 +104,160 @@ def send_menu_msg(token: str, chat_id: str, text: str, cfg: dict) -> None:
         "text": text,
         "reply_markup": build_keyboard(cfg),
     })
+
+
+def parse_clip_dt(path: Path) -> datetime:
+    try:
+        parts = path.stem.split("_")
+        if len(parts) >= 3 and len(parts[-2]) == 8 and len(parts[-1]) == 6 and parts[-1].isdigit():
+            d_s, t_s = parts[-2], parts[-1]
+            return datetime(
+                int(d_s[0:4]), int(d_s[4:6]), int(d_s[6:8]),
+                int(t_s[0:2]), int(t_s[2:4]), int(t_s[4:6]), tzinfo=BD_TZ,
+            )
+    except Exception:
+        pass
+    return datetime.fromtimestamp(path.stat().st_mtime, BD_TZ)
+
+
+def list_clips(clips_dir: Path, date_str: str | None = None) -> list[tuple[Path, datetime]]:
+    out = []
+    for p in clips_dir.glob("*.mp4"):
+        try:
+            if p.stat().st_size < 100 * 1024:
+                continue
+            dt = parse_clip_dt(p)
+            if date_str and dt.strftime("%Y-%m-%d") != date_str:
+                continue
+            out.append((p, dt))
+        except OSError:
+            pass
+    out.sort(key=lambda x: x[1], reverse=True)
+    return out
+
+
+def send_dates_menu(token: str, chat_id: str, clips_dir: Path, msg_id: int | None = None) -> None:
+    clips = list_clips(clips_dir)
+    counts: dict[str, int] = {}
+    for _, dt in clips:
+        d = dt.strftime("%Y-%m-%d")
+        counts[d] = counts.get(d, 0) + 1
+    if not counts:
+        api_call(token, "sendMessage", {"chat_id": chat_id, "text": "No clips recorded yet."})
+        return
+    rows = []
+    for d, cnt in list(counts.items())[:10]:
+        label = datetime.strptime(d, "%Y-%m-%d").strftime("%b %d, %Y")
+        rows.append([{"text": f"📁 {label} ({cnt} clips)", "callback_data": f"day:{d}:0"}])
+    markup = json.dumps({"inline_keyboard": rows})
+    if msg_id:
+        api_call(token, "editMessageText", {"chat_id": chat_id, "message_id": msg_id, "text": "Select a date:", "reply_markup": markup})
+    else:
+        api_call(token, "sendMessage", {"chat_id": chat_id, "text": "Select a date:", "reply_markup": markup})
+
+
+def send_day_page(token: str, chat_id: str, msg_id: int, clips_dir: Path, date_str: str, page: int) -> None:
+    clips = list_clips(clips_dir, date_str)
+    per_page = 6
+    total_pages = max(1, (len(clips) + per_page - 1) // per_page)
+    page = max(0, min(total_pages - 1, page))
+    chunk = clips[page * per_page : (page + 1) * per_page]
+
+    rows = []
+    for p, dt in chunk:
+        mb = p.stat().st_size / (1024 * 1024)
+        icon = "🔴 " if p.name.startswith("alert_") else ""
+        rows.append([{"text": f"{icon}{dt.strftime('%I:%M:%S %p')} • {mb:.1f} MB", "callback_data": f"get:{p.name}"}])
+
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅️ Prev", "callback_data": f"day:{date_str}:{page - 1}"})
+    nav.append({"text": "📅 Dates", "callback_data": "dlist"})
+    nav.append({"text": "🏠 Menu", "callback_data": "act:refresh"})
+    if page + 1 < total_pages:
+        nav.append({"text": "Next ➡️", "callback_data": f"day:{date_str}:{page + 1}"})
+    rows.append(nav)
+
+    label = datetime.strptime(date_str, "%Y-%m-%d").strftime("%b %d, %Y")
+    api_call(token, "editMessageText", {
+        "chat_id": chat_id,
+        "message_id": msg_id,
+        "text": f"Clips for {label} (Page {page + 1}/{total_pages}):",
+        "reply_markup": json.dumps({"inline_keyboard": rows}),
+    })
+
+
+def send_nearest_clip(token: str, chat_id: str, clips_dir: Path, target_dt: datetime, cfg: dict) -> None:
+    clips = list_clips(clips_dir)
+    if not clips:
+        send_menu_msg(token, chat_id, "No clips recorded yet.", cfg)
+        return
+    best_p, best_dt = min(clips, key=lambda x: abs((x[1] - target_dt).total_seconds()))
+    diff_min = abs((best_dt - target_dt).total_seconds()) / 60.0
+    if diff_min > 30:
+        send_menu_msg(
+            token, chat_id,
+            f"No footage within 30m of {target_dt.strftime('%I:%M %p')}.\nNearest clip: {best_dt.strftime('%b %d, %I:%M:%S %p')}",
+            cfg,
+        )
+        return
+    mb = best_p.stat().st_size / (1024 * 1024)
+    send_menu_msg(token, chat_id, f"Sending {best_dt.strftime('%b %d, %I:%M:%S %p')} ({mb:.1f} MB)...", cfg)
+    subprocess.Popen(["python3", "/home/phablet/cam/notify.py", str(best_p)])
+
+
+def handle_callback(token: str, chat_id: str, cb: dict) -> None:
+    cb_id = cb["id"]
+    data = cb.get("data", "")
+    msg_id = (cb.get("message") or {}).get("message_id")
+    cfg = load_cfg()
+    clips_dir = Path(cfg["clips_dir"])
+
+    if data == "dlist":
+        api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id})
+        send_dates_menu(token, chat_id, clips_dir, msg_id)
+    elif data == "act:refresh" and msg_id:
+        api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Refreshed"})
+        send_dashboard(token, chat_id, cfg, msg_id)
+    elif data == "act:cctv" and msg_id:
+        action = "stop" if is_daemon_running() else "start"
+        subprocess.run(["systemctl", "--user", action, "cctv-daemon"], capture_output=True)
+        time.sleep(0.3)
+        api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"CCTV {'ON' if action == 'start' else 'OFF'}"})
+        send_dashboard(token, chat_id, cfg, msg_id)
+    elif data == "act:home" and msg_id:
+        cfg["presence_enabled"] = not cfg.get("presence_enabled", False)
+        save_cfg(cfg)
+        api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": f"Home Detect {'ON' if cfg['presence_enabled'] else 'OFF'}"})
+        send_dashboard(token, chat_id, cfg, msg_id)
+    elif data == "act:lens" and msg_id:
+        order = [0, 1, 2]
+        cur = cfg.get("camera_id", 0)
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else 0
+        cfg["camera_id"] = nxt
+        save_cfg(cfg)
+        if is_daemon_running():
+            subprocess.run(["systemctl", "--user", "restart", "cctv-daemon"], capture_output=True)
+        api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Lens switched"})
+        send_dashboard(token, chat_id, cfg, msg_id)
+    elif data == "act:snap":
+        api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Taking snapshot..."})
+        handle_command(token, chat_id, "/snap")
+    elif data == "act:latest":
+        api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Sending latest clip..."})
+        handle_command(token, chat_id, "/latest")
+    elif data.startswith("day:") and msg_id:
+        _, date_str, p_str = data.split(":")
+        api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id})
+        send_day_page(token, chat_id, msg_id, clips_dir, date_str, int(p_str))
+    elif data.startswith("get:"):
+        fname = Path(data[4:]).name
+        target = clips_dir / fname
+        if target.exists():
+            api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Sending clip..."})
+            subprocess.Popen(["python3", "/home/phablet/cam/notify.py", str(target)])
+        else:
+            api_call(token, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "Clip not found."})
 
 
 def is_daemon_running() -> bool:
@@ -188,21 +369,21 @@ def handle_command(token: str, chat_id: str, text: str) -> None:
     cfg = load_cfg()
     clips_dir = Path(cfg["clips_dir"])
 
-    if t.startswith("📹 CCTV:"):
+    if t.startswith("📹"):
         if is_daemon_running():
             subprocess.run(["systemctl", "--user", "stop", "cctv-daemon"], capture_output=True)
-            send_menu_msg(token, chat_id, "CCTV is now OFF ⚪", cfg)
+            send_menu_msg(token, chat_id, "CCTV: OFF ⚪", cfg)
         else:
             subprocess.run(["systemctl", "--user", "start", "cctv-daemon"], capture_output=True)
-            send_menu_msg(token, chat_id, "CCTV is now ON 🟢", cfg)
+            send_menu_msg(token, chat_id, "CCTV: ON 🟢", cfg)
         return
-    if t.startswith("🏠 Home Detect:"):
+    if t.startswith("🏠"):
         cfg["presence_enabled"] = not cfg.get("presence_enabled", False)
         save_cfg(cfg)
         state = "ON 🟢" if cfg["presence_enabled"] else "OFF ⚪"
-        send_menu_msg(token, chat_id, f"Home Detection is now {state}", cfg)
+        send_menu_msg(token, chat_id, f"Home Detect: {state}", cfg)
         return
-    if t.startswith("📷 Cam:"):
+    if t.startswith("📷"):
         order = [0, 1, 2]
         cur = cfg.get("camera_id", 0)
         nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else 0
@@ -211,36 +392,49 @@ def handle_command(token: str, chat_id: str, text: str) -> None:
         cam_names = {0: "Main (Back)", 1: "Front", 2: "Ultrawide"}
         if is_daemon_running():
             subprocess.run(["systemctl", "--user", "restart", "cctv-daemon"], capture_output=True)
-        send_menu_msg(token, chat_id, f"Switched camera to {cam_names.get(nxt, str(nxt))}", cfg)
+        send_menu_msg(token, chat_id, f"Lens: {cam_names.get(nxt, str(nxt))}", cfg)
         return
-    if t == "📸 Snap":
+    if t in ("📸 Snap", "📸"):
         cmd = "/snap"
-    elif t == "🎞️ Latest Clip":
+    elif t in ("🎞️ Latest Clip", "🎞️ Latest", "🎞️"):
         cmd = "/latest"
-    elif t == "🔦 Flash ON":
-        cmd, arg = "/flash", "on"
-    elif t == "🔦 Flash OFF":
-        cmd, arg = "/flash", "off"
-    elif t == "📊 Status Report":
+    elif t in ("📅 Browse", "📅"):
+        cmd = "/browse"
+    elif t in ("📊 Status Report", "📊 Status", "📊"):
         cmd = "/status"
 
     if cmd in ("/start", "/help", "/menu"):
-        send_menu_msg(token, chat_id, "POCO X3 CCTV Controls ready:", cfg)
+        send_dashboard(token, chat_id, cfg)
+
+    elif cmd == "/browse":
+        send_dates_menu(token, chat_id, clips_dir)
+
+    elif cmd == "/at":
+        time_str = t[3:].strip().upper()
+        now_bd = datetime.now(BD_TZ)
+        parsed = None
+        for fmt in ("%I:%M %p", "%I:%M%p", "%I:%M:%S %p", "%I %p", "%I%p", "%H:%M", "%H:%M:%S"):
+            try:
+                tm = datetime.strptime(time_str, fmt)
+                parsed = now_bd.replace(hour=tm.hour, minute=tm.minute, second=tm.second, microsecond=0)
+                break
+            except ValueError:
+                pass
+        if not parsed:
+            send_menu_msg(token, chat_id, "Usage: /at 4:15 PM (or /at 16:15)", cfg)
+        else:
+            send_nearest_clip(token, chat_id, clips_dir, parsed, cfg)
+
+    elif cmd == "/ago":
+        if len(arg) >= 2 and arg[:-1].isdigit() and arg[-1] in ("m", "h", "s"):
+            val, unit = int(arg[:-1]), arg[-1]
+            delta = timedelta(minutes=val) if unit == "m" else (timedelta(hours=val) if unit == "h" else timedelta(seconds=val))
+            send_nearest_clip(token, chat_id, clips_dir, datetime.now(BD_TZ) - delta, cfg)
+        else:
+            send_menu_msg(token, chat_id, "Usage: /ago 30m or /ago 2h", cfg)
 
     elif cmd == "/status":
-        running = "ARMED 🟢" if is_daemon_running() else "DISARMED ⚪"
-        clips = list(clips_dir.glob("*.mp4"))
-        free_gb = shutil.disk_usage(clips_dir).free / (1024 ** 3)
-        cap, temp, charger = read_battery_info()
-        msg = (
-            f"Status: {running}\n"
-            f"Home Detect: {'ON 🟢' if cfg.get('presence_enabled') else 'OFF ⚪'}\n"
-            f"Sensitivity: {cfg.get('sensitivity', 'medium')} | Clip: {cfg.get('clip_seconds', 10)}s\n"
-            f"Clips: {len(clips)} | Free: {free_gb:.1f} GB\n"
-            f"Battery: {cap}% | Temp: {temp}C\n"
-            f"Charger: {charger}"
-        )
-        send_menu_msg(token, chat_id, msg, cfg)
+        send_dashboard(token, chat_id, cfg)
 
     elif cmd == "/snap":
         if not is_daemon_running():
@@ -312,6 +506,12 @@ def main() -> None:
             res = api_call(token, "getUpdates", {"offset": offset, "timeout": 25})
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1
+                if "callback_query" in upd:
+                    cb = upd["callback_query"]
+                    cb_chat = str(((cb.get("message") or {}).get("chat") or {}).get("id", ""))
+                    if cb_chat == allowed_chat:
+                        handle_callback(token, cb_chat, cb)
+                    continue
                 msg = upd.get("message") or {}
                 chat_id = str((msg.get("chat") or {}).get("id", ""))
                 text = msg.get("text", "")
