@@ -20,11 +20,10 @@ SNAP_PATH = Path("/tmp/cctv_snap.jpg")
 DUR_CACHE: dict[str, float] = {}
 
 
-def get_duration(path: Path) -> float:
+def get_duration(path: Path) -> float | None:
     key = f"{path.name}:{path.stat().st_size}"
     if key in DUR_CACHE:
         return DUR_CACHE[key]
-    dur = 10.0 if path.name.startswith("alert_") else 300.0
     try:
         res = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
@@ -32,10 +31,11 @@ def get_duration(path: Path) -> float:
         )
         if res.returncode == 0 and res.stdout.strip():
             dur = float(res.stdout.strip())
+            DUR_CACHE[key] = dur
+            return dur
     except Exception:
         pass
-    DUR_CACHE[key] = dur
-    return dur
+    return None
 
 
 def load_cfg() -> dict:
@@ -138,6 +138,10 @@ class MonitoringHandler(http.server.SimpleHTTPRequestHandler):
             if "rotation" in body and int(body["rotation"]) in (0, 90, 180, 270):
                 cfg["rotation"] = int(body["rotation"])
                 reload_needed = True
+            if "alert_cooldown_seconds" in body and str(body["alert_cooldown_seconds"]).isdigit():
+                cd = max(0, min(3600, int(body["alert_cooldown_seconds"])))
+                cfg["alert_cooldown_seconds"] = cd
+                reload_needed = True
 
             save_cfg(cfg)
             if restart_needed and is_armed():
@@ -148,9 +152,10 @@ class MonitoringHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"ok": True, "cfg": {
                 "presence_enabled": cfg.get("presence_enabled", False),
                 "sensitivity": cfg.get("sensitivity", "medium"),
-                "clip_seconds": cfg.get("clip_seconds", 10),
+                "clip_seconds": cfg.get("clip_seconds", 30),
                 "camera_id": cfg.get("camera_id", 0),
                 "rotation": cfg.get("rotation", 0),
+                "alert_cooldown_seconds": cfg.get("alert_cooldown_seconds", 600),
             }})
             return
 
@@ -178,8 +183,9 @@ class MonitoringHandler(http.server.SimpleHTTPRequestHandler):
                 "camera_id": cfg.get("camera_id", 0),
                 "presence_enabled": cfg.get("presence_enabled", False),
                 "sensitivity": cfg.get("sensitivity", "medium"),
-                "clip_seconds": cfg.get("clip_seconds", 10),
+                "clip_seconds": cfg.get("clip_seconds", 30),
                 "rotation": cfg.get("rotation", 0),
+                "alert_cooldown_seconds": cfg.get("alert_cooldown_seconds", 600),
                 **tel,
             })
             return
@@ -198,14 +204,31 @@ class MonitoringHandler(http.server.SimpleHTTPRequestHandler):
                 kind = "alert" if c.name.startswith("alert_") else ("event" if c.name.startswith("event_") else "clip")
                 if kind_filter != "all" and kind != kind_filter:
                     continue
-                dur = round(get_duration(c), 1)
-                end_sec = dt.hour * 3600 + dt.minute * 60 + dt.second
-                start_sec = max(0.0, end_sec - dur)
+                raw_dur = get_duration(c)
+                if raw_dur is None:
+                    continue  # still recording (no moov atom yet)
+                dur = round(raw_dur, 1)
+                start_sec = None
+                display_dt = dt
+                try:
+                    parts = c.stem.split("_")
+                    if len(parts) >= 3 and len(parts[-2]) == 8 and len(parts[-1]) == 6 and parts[-1].isdigit():
+                        d_s, t_s = parts[-2], parts[-1]
+                        display_dt = datetime(
+                            int(d_s[0:4]), int(d_s[4:6]), int(d_s[6:8]),
+                            int(t_s[0:2]), int(t_s[2:4]), int(t_s[4:6]), tzinfo=BD_TZ
+                        )
+                        start_sec = float(display_dt.hour * 3600 + display_dt.minute * 60 + display_dt.second)
+                except Exception:
+                    pass
+                if start_sec is None:
+                    end_sec = dt.hour * 3600 + dt.minute * 60 + dt.second
+                    start_sec = max(0.0, end_sec - dur)
                 events.append({
                     "name": c.name,
                     "kind": kind,
-                    "ts": dt.strftime("%b %d, %I:%M:%S %p"),
-                    "date": dt.strftime("%Y-%m-%d"),
+                    "ts": display_dt.strftime("%b %d, %I:%M:%S %p"),
+                    "date": display_dt.strftime("%Y-%m-%d"),
                     "size_mb": round(st.st_size / (1024 * 1024), 1),
                     "start_sec": round(start_sec, 1),
                     "duration_sec": dur,
@@ -443,31 +466,33 @@ button.primary {
 }
 .telemetry-strip {
   max-width: 1280px;
-  margin: 12px auto 0;
-  padding: 0 16px;
+  margin: 10px auto 0;
+  padding: 0 12px;
+}
+.telemetry-bar {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
-}
-@media (max-width: 600px) {
-  .telemetry-strip { grid-template-columns: repeat(2, 1fr); }
-}
-.stat {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 8px 12px;
   box-shadow: var(--shadow);
+  overflow: hidden;
 }
-.stat-label { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.stat-val { font-size: 0.95rem; font-weight: 600; margin-top: 2px; }
+.stat {
+  padding: 8px 10px;
+  border-right: 1px solid var(--border);
+  min-width: 0;
+}
+.stat:last-child { border-right: none; }
+.stat-label { font-size: 0.65rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.stat-val { font-size: 0.86rem; font-weight: 600; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 main {
   max-width: 1280px;
-  margin: 12px auto 24px;
-  padding: 0 16px;
+  margin: 10px auto 24px;
+  padding: 0 12px;
   display: grid;
   grid-template-columns: 1fr 360px;
-  gap: 14px;
+  gap: 12px;
   align-items: start;
 }
 @media (max-width: 900px) {
@@ -655,18 +680,26 @@ input[type="date"] {
       <span class="badge bad" id="armBadge"><span class="dot"></span><span id="armText">--</span></span>
     </div>
     <div class="head-actions">
-      <a class="btn" href="/timeline">Timeline</a>
-      <button onclick="openSettings()">Settings</button>
-      <button class="primary" id="armBtn" onclick="toggleArm()">--</button>
+      <a class="btn icon-btn" href="/timeline" title="Timeline" aria-label="Timeline">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+      </a>
+      <button class="icon-btn" onclick="openSettings()" title="Settings" aria-label="Settings">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.4 1.13H21a2 2 0 1 1 0 4h-.09c-.63.11-1.14.53-1.51 1.13z"/></svg>
+      </button>
+      <button class="primary icon-btn" id="armBtn" onclick="toggleArm()" title="Toggle CCTV" aria-label="Toggle CCTV">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+      </button>
     </div>
   </div>
 </header>
 
 <section class="telemetry-strip">
-  <div class="stat"><div class="stat-label">Battery</div><div class="stat-val" id="telBat">--</div></div>
-  <div class="stat"><div class="stat-label">Power</div><div class="stat-val" id="telPwr">--</div></div>
-  <div class="stat"><div class="stat-label">Temp</div><div class="stat-val" id="telTemp">--</div></div>
-  <div class="stat"><div class="stat-label">Storage</div><div class="stat-val" id="telDisk">--</div></div>
+  <div class="telemetry-bar">
+    <div class="stat"><div class="stat-label">Battery</div><div class="stat-val" id="telBat">--</div></div>
+    <div class="stat"><div class="stat-label">Power</div><div class="stat-val" id="telPwr">--</div></div>
+    <div class="stat"><div class="stat-label">Temp</div><div class="stat-val" id="telTemp">--</div></div>
+    <div class="stat"><div class="stat-label">Free</div><div class="stat-val" id="telDisk">--</div></div>
+  </div>
 </section>
 
 <main>
@@ -684,11 +717,13 @@ input[type="date"] {
         <button data-cam="1" onclick="setCam(1)">Front</button>
         <button data-cam="2" onclick="setCam(2)">Wide</button>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button id="liveBtn" onclick="showLive()">Live</button>
-        <button id="soundBtn" onclick="toggleSound()">Sound: OFF</button>
-        <a class="btn" href="/api/snap">Snapshot</a>
-        <button onclick="goFullscreen()">Fullscreen</button>
+      <div style="display:flex;gap:6px;align-items:center">
+        <button class="icon-btn" id="soundBtn" onclick="toggleSound()" title="Toggle Sound" aria-label="Toggle Sound">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+        </button>
+        <button class="icon-btn" onclick="goFullscreen()" title="Fullscreen" aria-label="Fullscreen">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
       </div>
     </div>
   </section>
@@ -697,15 +732,10 @@ input[type="date"] {
     <div class="side-head">
       <div class="side-title-row">
         <h2>Events (<span id="evCount">0</span>)</h2>
-        <input type="date" id="dateFilter" aria-label="Filter by date" onchange="loadEvents()">
-      </div>
-      <div class="side-filters">
-        <div class="seg" id="kindSeg">
-          <button class="active" data-kind="all" onclick="setKind('all')">All</button>
-          <button data-kind="alert" onclick="setKind('alert')">Alerts</button>
-          <button data-kind="event" onclick="setKind('event')">5m</button>
+        <div style="display:flex;gap:6px;align-items:center">
+          <input type="date" id="dateFilter" aria-label="Filter by date" onchange="loadEvents()">
+          <button class="icon-btn" onclick="clearDate()">All</button>
         </div>
-        <button class="icon-btn" onclick="clearDate()">Reset</button>
       </div>
     </div>
     <div class="event-list" id="evList"></div>
@@ -737,6 +767,15 @@ input[type="date"] {
         <button data-d="10" onclick="setDur(10)">10s</button>
         <button data-d="15" onclick="setDur(15)">15s</button>
         <button data-d="30" onclick="setDur(30)">30s</button>
+      </div>
+    </div>
+    <div class="setting-row">
+      <span class="setting-label">Alert Cooldown</span>
+      <div class="seg" id="cdSeg">
+        <button data-cd="60" onclick="setCd(60)">1m</button>
+        <button data-cd="300" onclick="setCd(300)">5m</button>
+        <button data-cd="600" onclick="setCd(600)">10m</button>
+        <button data-cd="1800" onclick="setCd(1800)">30m</button>
       </div>
     </div>
     <div class="setting-row">
@@ -799,17 +838,22 @@ async function startPcmAudio() {
   } catch (e) {}
 }
 
+const SVG_SOUND_OFF = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+const SVG_SOUND_ON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+
 function toggleSound() {
   const btn = document.getElementById('soundBtn');
   soundOn = !soundOn;
   if (soundOn && !curPlaying) {
-    btn.textContent = 'Sound: ON';
+    btn.classList.add('primary');
+    btn.innerHTML = SVG_SOUND_ON;
     startPcmAudio();
   } else {
     soundOn = false;
     if (audioAbort) { audioAbort.abort(); audioAbort = null; }
     if (audioCtx) { audioCtx.close().catch(() => {}); audioCtx = null; }
-    btn.textContent = 'Sound: OFF';
+    btn.classList.remove('primary');
+    btn.innerHTML = SVG_SOUND_OFF;
   }
 }
 
@@ -864,12 +908,14 @@ async function refreshStatus() {
   const badge = document.getElementById('armBadge');
   badge.className = 'badge ' + (d.armed ? 'ok' : 'bad');
   document.getElementById('armText').textContent = d.armed ? 'ACTIVE' : 'INACTIVE';
-  document.getElementById('armBtn').textContent = d.armed ? 'Stop' : 'Start';
+  const armBtn = document.getElementById('armBtn');
+  armBtn.className = (d.armed ? 'primary ' : '') + 'icon-btn';
+  armBtn.title = d.armed ? 'Stop CCTV' : 'Start CCTV';
 
   document.getElementById('telBat').textContent = d.battery != null ? d.battery + '%' : '--';
   document.getElementById('telPwr').textContent = d.charger || '--';
   document.getElementById('telTemp').textContent = d.temp != null ? d.temp + '°C' : '--';
-  document.getElementById('telDisk').textContent = d.free_gb + ' GB free';
+  document.getElementById('telDisk').textContent = d.free_gb + ' GB';
 
   const lensEl = document.getElementById('hudLens');
   if (lensEl) lensEl.textContent = LENS[d.camera_id] || 'Main';
@@ -878,6 +924,7 @@ async function refreshStatus() {
   document.querySelectorAll('#sensSeg button').forEach(b => b.classList.toggle('active', b.dataset.s === d.sensitivity));
   document.querySelectorAll('#durSeg button').forEach(b => b.classList.toggle('active', Number(b.dataset.d) === d.clip_seconds));
   document.querySelectorAll('#rotSeg button').forEach(b => b.classList.toggle('active', Number(b.dataset.r) === d.rotation));
+  document.querySelectorAll('#cdSeg button').forEach(b => b.classList.toggle('active', Number(b.dataset.cd) === d.alert_cooldown_seconds));
   document.getElementById('setPresBtn').textContent = d.presence_enabled ? 'ON' : 'OFF';
 }
 
@@ -892,15 +939,18 @@ async function loadEvents() {
     return;
   }
   list.innerHTML = d.events.map(ev => {
+    const durLbl = Math.round(ev.duration_sec || 0) + 's';
     const tag = ev.kind === 'alert'
-      ? '<span class="tag alert">Alert</span>'
-      : (ev.kind === 'event' ? '<span class="tag">5m</span>' : '<span class="tag">Clip</span>');
+      ? '<span class="tag alert">Alert &bull; ' + durLbl + '</span>'
+      : '<span class="tag">' + durLbl + '</span>';
     return '<div class="ev-row' + (ev.name === curPlaying ? ' playing' : '') + '" data-name="' + ev.name + '" data-ts="' + ev.ts + '">' +
       '<div class="ev-meta"><div class="ev-top"><span class="ev-time">' + ev.ts + '</span>' + tag + '</div>' +
       '<div class="ev-sub">' + ev.size_mb + ' MB</div></div>' +
       '<div class="ev-actions">' +
-      '<a class="btn icon-btn" href="/' + encodeURIComponent(ev.name) + '" download title="Download">&#8681;</a>' +
-      '<button class="icon-btn del" data-del="' + ev.name + '" title="Delete">&times;</button>' +
+      '<a class="btn icon-btn" href="/' + encodeURIComponent(ev.name) + '" download title="Download" aria-label="Download">' +
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>' +
+      '<button class="icon-btn del" data-del="' + ev.name + '" title="Delete" aria-label="Delete">' +
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg></button>' +
       '</div></div>';
   }).join('');
   list.querySelectorAll('.ev-row').forEach(row => {
@@ -914,15 +964,9 @@ async function loadEvents() {
   });
 }
 
-function setKind(k) {
-  curKind = k;
-  document.querySelectorAll('#kindSeg button').forEach(b => b.classList.toggle('active', b.dataset.kind === k));
-  loadEvents();
-}
-
 function clearDate() {
   document.getElementById('dateFilter').value = '';
-  setKind('all');
+  loadEvents();
 }
 
 async function toggleArm() {
@@ -944,6 +988,7 @@ function togglePresence() { updateSettings({presence_enabled: !curCfg.presence_e
 function setSens(s) { updateSettings({sensitivity: s}); }
 function setDur(d) { updateSettings({clip_seconds: d}); }
 function setRot(r) { updateSettings({rotation: r}); }
+function setCd(cd) { updateSettings({alert_cooldown_seconds: cd}); }
 
 async function delClip(name) {
   await fetch('/delete/' + encodeURIComponent(name), {method: 'POST'});
@@ -1009,8 +1054,10 @@ a.btn, button, input[type="date"] {
   overflow: hidden; position: relative; display: flex; align-items: center; justify-content: center;
   border: 1px solid var(--border);
 }
-video { width: 100%; height: 100%; object-fit: contain; }
-.empty-msg { color: #9ca3af; font-size: 0.88rem; position: absolute; }
+video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; transition: opacity 0.06s linear; }
+video.hidden-buf { opacity: 0; pointer-events: none; z-index: 0; }
+video.active-vid { opacity: 1; z-index: 1; }
+.empty-msg { color: #9ca3af; font-size: 0.88rem; position: absolute; z-index: 2; }
 
 .transport {
   max-width: 1100px; width: 100%; margin: 10px auto 0; padding: 0 12px;
@@ -1027,32 +1074,39 @@ video { width: 100%; height: 100%; object-fit: contain; }
   padding: 12px; display: flex; flex-direction: column; gap: 10px;
 }
 .nvr-top { display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem; color: var(--muted); }
-.track-scroll {
-  overflow-x: auto; border: 1px solid var(--border); border-radius: 10px;
-  background: var(--surface-alt); position: relative; touch-action: pan-x;
+.track-wrap {
+  position: relative; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface-alt); overflow: hidden;
 }
-.track-inner { position: relative; height: 132px; min-width: 100%; user-select: none; cursor: ew-resize; }
+.track-scroll {
+  overflow-x: auto; position: relative; touch-action: pan-x; scrollbar-width: none;
+}
+.track-scroll::-webkit-scrollbar { display: none; }
+.track-pad {
+  display: inline-block; padding: 0 50%; min-width: 100%; vertical-align: top;
+}
+.track-inner { position: relative; height: 96px; user-select: none; }
 .ruler { height: 28px; border-bottom: 1px solid var(--border); position: relative; font-size: 0.7rem; color: var(--muted); }
 .tick { position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--border); padding-left: 4px; display: flex; align-items: center; white-space: nowrap; }
-.lane {
-  position: relative; height: 52px; border-bottom: 1px solid var(--border);
-}
-.lane:last-of-type { border-bottom: none; }
-.lane-label {
-  position: sticky; left: 6px; top: 4px; z-index: 2; font-size: 0.65rem;
-  font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
-  color: var(--muted); pointer-events: none;
-}
+.lane { position: relative; height: 68px; }
 .clip-block {
-  position: absolute; top: 18px; height: 26px; min-width: 5px; border-radius: 5px;
-  background: var(--accent); opacity: 0.85; cursor: pointer;
+  position: absolute; top: 18px; height: 34px; min-width: 2px; border-radius: 0;
+  background: var(--accent); opacity: 0.72; cursor: pointer;
 }
-.clip-block.alert { background: var(--bad); }
-.clip-block.active { opacity: 1; outline: 2px solid #fff; z-index: 3; }
-.playhead {
-  position: absolute; top: 0; bottom: 0; width: 2px; background: #f59e0b; z-index: 5; pointer-events: none;
+.clip-block.alert::after {
+  content: ''; position: absolute; top: -7px; left: 0; width: 6px; height: 6px;
+  border-radius: 50%; background: var(--bad);
 }
-.playhead::before {
+.clip-block.active {
+  opacity: 1;
+  filter: brightness(1.22);
+  z-index: 4;
+}
+.playhead-fixed {
+  position: absolute; top: 0; bottom: 0; left: 50%; width: 2px;
+  background: #f59e0b; z-index: 10; pointer-events: none; transform: translateX(-1px);
+}
+.playhead-fixed::before {
   content: ''; position: absolute; top: 0; left: -5px;
   border-left: 6px solid transparent; border-right: 6px solid transparent; border-top: 8px solid #f59e0b;
 }
@@ -1061,22 +1115,29 @@ video { width: 100%; height: 100%; object-fit: contain; }
 <body>
 <header>
   <div class="left">
-    <a class="btn" href="/">&larr; Monitor</a>
+    <a class="btn" href="/" title="Monitor" aria-label="Monitor" style="display:inline-flex;align-items:center;gap:6px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+    </a>
   </div>
   <div class="right">
     <input type="date" id="datePick" onchange="loadDay()">
     <div class="seg" id="zoomSeg">
-      <button data-z="1" onclick="setZoom(1)">1x</button>
-      <button class="active" data-z="4" onclick="setZoom(4)">4x</button>
-      <button data-z="12" onclick="setZoom(12)">12x</button>
+      <button onclick="changeZoom(-1)" aria-label="Zoom out"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+      <button id="zoomLabel" style="min-width:44px;color:var(--text)" onclick="setZoomIdx(4)">144x</button>
+      <button onclick="changeZoom(1)" aria-label="Zoom in"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
     </div>
   </div>
 </header>
 
 <div class="player-wrap">
-  <div class="stage">
-    <video id="player" controls playsinline></video>
-    <div class="empty-msg" id="emptyMsg">No clips for this date</div>
+  <div class="stage" id="nvrStage" onclick="togglePlay()">
+    <video id="playerA" class="active-vid" playsinline preload="auto"></video>
+    <video id="playerB" class="hidden-buf" playsinline preload="auto"></video>
+    <div class="empty-msg" id="emptyMsg" style="display:none;text-align:center">
+      <div id="emptyText">No clips for this date</div>
+      <a class="btn" href="/" style="margin-top:10px;display:inline-flex;align-items:center;gap:6px;background:var(--accent);border-color:var(--accent);color:#fff">Go Live</a>
+    </div>
   </div>
 </div>
 
@@ -1086,35 +1147,63 @@ video { width: 100%; height: 100%; object-fit: contain; }
     <div id="clipLabel" style="font-size:0.78rem;color:var(--muted)">0 clips</div>
   </div>
   <div class="transport-btns">
-    <button onclick="stepClip(-1)">&laquo; Prev</button>
-    <button onclick="togglePlay()" id="playBtn">Play</button>
-    <button onclick="stepClip(1)">Next &raquo;</button>
+    <button onclick="stepClip(-1)" title="Previous" aria-label="Previous" style="display:inline-flex;align-items:center;padding:7px 9px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+    </button>
+    <button onclick="togglePlay()" id="playBtn" title="Play/Pause" aria-label="Play/Pause" style="display:inline-flex;align-items:center;padding:7px 11px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+    </button>
+    <button onclick="stepClip(1)" title="Next" aria-label="Next" style="display:inline-flex;align-items:center;padding:7px 9px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+    </button>
+    <button onclick="toggleMute()" id="muteBtn" title="Mute/Unmute" aria-label="Mute/Unmute" style="display:inline-flex;align-items:center;padding:7px 9px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+    </button>
+    <button onclick="goNvrFullscreen()" title="Fullscreen" aria-label="Fullscreen" style="display:inline-flex;align-items:center;padding:7px 9px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+    </button>
   </div>
 </div>
 
 <div class="nvr-panel">
   <div class="nvr-card">
     <div class="nvr-top">
-      <span>Drag or tap timeline to scrub</span>
-      <span id="rangeLabel">24h</span>
+      <span>Slide timeline under center cursor</span>
+      <span id="rangeLabel">2h view</span>
     </div>
-    <div class="track-scroll" id="trackScroll">
-      <div class="track-inner" id="trackInner">
-        <div class="ruler" id="ruler"></div>
-        <div class="lane" id="laneAlerts"><span class="lane-label">Alerts</span></div>
-        <div class="lane" id="laneEvents"><span class="lane-label">Recordings</span></div>
-        <div class="playhead" id="playhead" style="left:0%"></div>
+    <div class="track-wrap">
+      <div class="playhead-fixed"></div>
+      <div class="track-scroll" id="trackScroll">
+        <div class="track-pad">
+          <div class="track-inner" id="trackInner">
+            <div class="ruler" id="ruler"></div>
+            <div class="lane" id="laneMain"></div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 </div>
 
 <script>
+const ZOOMS = [1, 4, 12, 48, 144, 288, 720, 1440];
+let zoomIdx = 4;
 let dayEvents = [];
-let zoom = 4;
 let activeIdx = -1;
-let dragging = false;
-const player = document.getElementById('player');
+let curSec = 0;
+let programmaticScroll = false;
+let scrollTimer = null;
+const playerA = document.getElementById('playerA');
+const playerB = document.getElementById('playerB');
+let activePlayer = playerA;
+let standbyPlayer = playerB;
+let preloadedIdx = -1;
+let isMuted = false;
+let unlockedStandby = false;
+let userScrolling = false;
+let lastScrubMs = 0;
+const scroller = document.getElementById('trackScroll');
+const inner = document.getElementById('trackInner');
 
 function fmt12(sec) {
   sec = Math.max(0, Math.min(86399, Math.floor(sec)));
@@ -1126,57 +1215,88 @@ function fmt12(sec) {
   return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0') + ' ' + ap;
 }
 
-function setZoom(z) {
-  zoom = z;
-  document.querySelectorAll('#zoomSeg button').forEach(b => b.classList.toggle('active', Number(b.dataset.z) === z));
-  document.getElementById('trackInner').style.width = (z * 100) + '%';
-  document.getElementById('rangeLabel').textContent = z === 1 ? '24h view' : (z === 4 ? '6h view' : '2h view');
-  renderRuler();
-  renderClips();
-  centerPlayhead();
+function trackWidthPx() {
+  return Math.max(300, scroller.clientWidth * ZOOMS[zoomIdx]);
 }
 
-function centerPlayhead() {
-  const scroller = document.getElementById('trackScroll');
-  const inner = document.getElementById('trackInner');
-  const pct = parseFloat(document.getElementById('playhead').style.left || '0') / 100;
-  scroller.scrollLeft = Math.max(0, pct * inner.scrollWidth - scroller.clientWidth / 2);
+function setZoomIdx(idx) {
+  zoomIdx = Math.max(0, Math.min(ZOOMS.length - 1, idx));
+  const z = ZOOMS[zoomIdx];
+  document.getElementById('zoomLabel').textContent = z + 'x';
+  inner.style.width = trackWidthPx() + 'px';
+  const labels = {1:'24h view', 4:'6h view', 12:'2h view', 48:'30m view', 144:'10m view', 288:'5m view', 720:'2m view', 1440:'1m view'};
+  document.getElementById('rangeLabel').textContent = labels[z] || (z + 'x');
+  renderRuler();
+  renderClips();
+  scrollToSec(curSec);
+}
+
+function changeZoom(delta) { setZoomIdx(zoomIdx + delta); }
+
+function scrollToSec(sec) {
+  curSec = Math.max(0, Math.min(86399, sec));
+  programmaticScroll = true;
+  scroller.scrollLeft = (curSec / 86400) * trackWidthPx();
+  document.getElementById('phLabel').textContent = fmt12(curSec);
+  requestAnimationFrame(() => { programmaticScroll = false; });
 }
 
 function renderRuler() {
   const ruler = document.getElementById('ruler');
-  const stepHours = zoom >= 12 ? 1 : (zoom >= 4 ? 2 : 4);
+  const z = ZOOMS[zoomIdx];
+  const stepSec = z >= 1440 ? 15 : (z >= 720 ? 30 : (z >= 288 ? 60 : (z >= 144 ? 300 : (z >= 48 ? 900 : (z >= 12 ? 3600 : (z >= 4 ? 7200 : 14400))))));
   let html = '';
-  for (let h = 0; h < 24; h += stepHours) {
-    const pct = (h / 24) * 100;
+  for (let sec = 0; sec < 86400; sec += stepSec) {
+    const pct = (sec / 86400) * 100;
+    const h = Math.floor(sec / 3600), min = Math.floor((sec % 3600) / 60), s = sec % 60;
     const ap = h >= 12 ? 'PM' : 'AM';
     const h12 = h % 12 || 12;
-    html += '<div class="tick" style="left:' + pct + '%">' + h12 + ' ' + ap + '</div>';
+    let lbl = h12 + ' ' + ap;
+    if (s > 0) lbl = h12 + ':' + String(min).padStart(2,'0') + ':' + String(s).padStart(2,'0');
+    else if (min > 0) lbl = h12 + ':' + String(min).padStart(2,'0');
+    html += '<div class="tick" style="left:' + pct + '%">' + lbl + '</div>';
   }
   ruler.innerHTML = html;
 }
 
 function renderClips() {
-  const alerts = document.getElementById('laneAlerts');
-  const events = document.getElementById('laneEvents');
-  let aHtml = '<span class="lane-label">Alerts</span>';
-  let eHtml = '<span class="lane-label">Recordings</span>';
-  dayEvents.forEach((ev, i) => {
+  const lane = document.getElementById('laneMain');
+  lane.innerHTML = dayEvents.map((ev, i) => {
     const left = (ev.start_sec / 86400) * 100;
-    const width = Math.max(0.35, (ev.duration_sec / 86400) * 100);
-    const block = '<div class="clip-block ' + (ev.kind === 'alert' ? 'alert' : '') + (i === activeIdx ? ' active' : '') + '" ' +
+    const width = (ev.duration_sec / 86400) * 100;
+    return '<div class="clip-block ' + (ev.kind === 'alert' ? 'alert ' : '') + (i === activeIdx ? 'active' : '') + '" ' +
       'style="left:' + left + '%;width:' + width + '%" data-idx="' + i + '"></div>';
-    if (ev.kind === 'alert') aHtml += block;
-    else eHtml += block;
-  });
-  alerts.innerHTML = aHtml;
-  events.innerHTML = eHtml;
-  document.querySelectorAll('.clip-block').forEach(el => {
+  }).join('');
+  lane.querySelectorAll('.clip-block').forEach(el => {
     el.addEventListener('click', e => {
       e.stopPropagation();
       playIndex(Number(el.dataset.idx), 0);
     });
   });
+}
+
+function isContiguous(idxA, idxB) {
+  if (idxA < 0 || idxB >= dayEvents.length) return false;
+  const a = dayEvents[idxA], b = dayEvents[idxB];
+  return (b.start_sec - (a.start_sec + a.duration_sec)) <= 3.0;
+}
+
+function preloadNext(idx) {
+  const nxt = idx + 1;
+  if (isContiguous(idx, nxt) && preloadedIdx !== nxt) {
+    preloadedIdx = nxt;
+    standbyPlayer.src = '/' + encodeURIComponent(dayEvents[nxt].name);
+    standbyPlayer.load();
+  }
+}
+
+function swapToStandby() {
+  const old = activePlayer;
+  activePlayer = standbyPlayer;
+  standbyPlayer = old;
+  activePlayer.className = 'active-vid';
+  standbyPlayer.className = 'hidden-buf';
+  standbyPlayer.pause();
 }
 
 function playIndex(idx, offsetSec) {
@@ -1185,60 +1305,172 @@ function playIndex(idx, offsetSec) {
   const ev = dayEvents[idx];
   document.getElementById('emptyMsg').style.display = 'none';
   document.getElementById('clipLabel').textContent = ev.ts + ' • ' + ev.size_mb + ' MB';
-  player.src = '/' + encodeURIComponent(ev.name);
-  player.onloadedmetadata = () => {
-    if (offsetSec > 0 && offsetSec < player.duration) player.currentTime = offsetSec;
-    player.play().catch(() => {});
-  };
-  const pct = ((ev.start_sec + (offsetSec || 0)) / 86400) * 100;
-  document.getElementById('playhead').style.left = pct + '%';
-  document.getElementById('phLabel').textContent = fmt12(ev.start_sec + (offsetSec || 0));
+
+  if (preloadedIdx === idx && offsetSec <= 0.1 && standbyPlayer.readyState >= 2) {
+    swapToStandby();
+    activePlayer.currentTime = 0;
+    activePlayer.play().catch(() => {});
+  } else {
+    activePlayer.src = '/' + encodeURIComponent(ev.name);
+    activePlayer.onloadedmetadata = () => {
+      if (offsetSec > 0 && offsetSec < activePlayer.duration) activePlayer.currentTime = offsetSec;
+      activePlayer.play().catch(() => {});
+    };
+  }
+  preloadedIdx = -1;
+  preloadNext(idx);
+  scrollToSec(ev.start_sec + (offsetSec || 0));
   renderClips();
-  centerPlayhead();
+}
+
+function showNoFootage(msg) {
+  activeIdx = -1;
+  activePlayer.pause();
+  activePlayer.removeAttribute('src');
+  activePlayer.load();
+  document.getElementById('emptyText').textContent = msg;
+  document.getElementById('emptyMsg').style.display = 'block';
+  document.getElementById('clipLabel').textContent = 'No recording';
+  renderClips();
 }
 
 function stepClip(dir) {
-  if (!dayEvents.length) return;
-  const nxt = Math.max(0, Math.min(dayEvents.length - 1, activeIdx + dir));
+  if (!dayEvents.length) {
+    showNoFootage('No footage available');
+    return;
+  }
+  let nxt;
+  if (activeIdx === -1) {
+    if (dir > 0) {
+      nxt = dayEvents.findIndex(ev => ev.start_sec > curSec);
+      if (nxt === -1) { showNoFootage('No footage available'); return; }
+    } else {
+      nxt = -1;
+      for (let i = dayEvents.length - 1; i >= 0; i--) {
+        if (dayEvents[i].start_sec < curSec) { nxt = i; break; }
+      }
+      if (nxt === -1) { showNoFootage('No earlier footage'); return; }
+    }
+  } else {
+    nxt = activeIdx + dir;
+    if (nxt >= dayEvents.length) {
+      showNoFootage('No footage available');
+      return;
+    }
+    if (nxt < 0) return;
+  }
   playIndex(nxt, 0);
 }
 
-function togglePlay() {
-  if (player.paused) player.play().catch(() => {});
-  else player.pause();
+function unlockBothPlayers() {
+  if (unlockedStandby) return;
+  unlockedStandby = true;
+  standbyPlayer.muted = true;
+  standbyPlayer.play().then(() => { standbyPlayer.pause(); standbyPlayer.muted = isMuted; }).catch(() => {});
 }
 
-function scrubAt(clientX, commit) {
-  const inner = document.getElementById('trackInner');
-  const rect = inner.getBoundingClientRect();
-  const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-  const sec = pct * 86400;
-  document.getElementById('playhead').style.left = (pct * 100) + '%';
-  document.getElementById('phLabel').textContent = fmt12(sec);
-  if (commit) {
-    const idx = dayEvents.findIndex(ev => sec >= ev.start_sec && sec <= ev.start_sec + ev.duration_sec);
-    if (idx !== -1) playIndex(idx, sec - dayEvents[idx].start_sec);
+function togglePlay() {
+  unlockBothPlayers();
+  if (activePlayer.paused) activePlayer.play().catch(() => {});
+  else activePlayer.pause();
+}
+
+const SVG_VOL_ON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+const SVG_VOL_OFF = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
+
+function toggleMute() {
+  isMuted = !isMuted;
+  playerA.muted = isMuted;
+  playerB.muted = isMuted;
+  document.getElementById('muteBtn').innerHTML = isMuted ? SVG_VOL_OFF : SVG_VOL_ON;
+}
+
+function goNvrFullscreen() {
+  const el = document.getElementById('nvrStage');
+  if (el.requestFullscreen) el.requestFullscreen();
+}
+
+function applyScrub(sec, finalize) {
+  const idx = dayEvents.findIndex(ev => sec >= ev.start_sec && sec <= ev.start_sec + ev.duration_sec);
+  if (idx !== -1) {
+    const ev = dayEvents[idx];
+    const offset = Math.max(0, sec - ev.start_sec);
+    document.getElementById('emptyMsg').style.display = 'none';
+    document.getElementById('clipLabel').textContent = ev.ts + ' • ' + ev.size_mb + ' MB';
+    if (idx === activeIdx) {
+      if (activePlayer.readyState >= 1) activePlayer.currentTime = offset;
+      if (finalize && activePlayer.paused) activePlayer.play().catch(() => {});
+    } else {
+      activeIdx = idx;
+      activePlayer.src = '/' + encodeURIComponent(ev.name);
+      activePlayer.muted = isMuted;
+      activePlayer.onloadedmetadata = () => {
+        if (offset > 0 && offset < activePlayer.duration) activePlayer.currentTime = offset;
+        if (finalize) activePlayer.play().catch(() => {});
+      };
+      preloadedIdx = -1;
+      preloadNext(idx);
+      renderClips();
+    }
+  } else if (finalize) {
+    showNoFootage('No footage at ' + fmt12(sec));
   }
 }
 
-const track = document.getElementById('trackInner');
-track.addEventListener('mousedown', e => { dragging = true; scrubAt(e.clientX, false); });
-window.addEventListener('mousemove', e => { if (dragging) scrubAt(e.clientX, false); });
-window.addEventListener('mouseup', e => { if (dragging) { dragging = false; scrubAt(e.clientX, true); } });
-track.addEventListener('click', e => scrubAt(e.clientX, true));
+scroller.addEventListener('touchstart', () => { userScrolling = true; unlockBothPlayers(); }, {passive: true});
+scroller.addEventListener('mousedown', () => { userScrolling = true; unlockBothPlayers(); });
+window.addEventListener('mouseup', () => { userScrolling = false; });
 
-player.addEventListener('play', () => { document.getElementById('playBtn').textContent = 'Pause'; });
-player.addEventListener('pause', () => { document.getElementById('playBtn').textContent = 'Play'; });
-player.addEventListener('timeupdate', () => {
-  if (dragging || activeIdx < 0 || activeIdx >= dayEvents.length) return;
-  const sec = dayEvents[activeIdx].start_sec + player.currentTime;
-  const pct = Math.min(100, (sec / 86400) * 100);
-  document.getElementById('playhead').style.left = pct + '%';
+scroller.addEventListener('scroll', () => {
+  if (programmaticScroll) return;
+  const sec = Math.max(0, Math.min(86399, (scroller.scrollLeft / trackWidthPx()) * 86400));
+  curSec = sec;
   document.getElementById('phLabel').textContent = fmt12(sec);
+
+  const nowMs = performance.now();
+  if (nowMs - lastScrubMs > 90) {
+    lastScrubMs = nowMs;
+    applyScrub(sec, false);
+  }
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(() => {
+    userScrolling = false;
+    applyScrub(sec, true);
+  }, 140);
 });
-player.addEventListener('ended', () => {
-  if (activeIdx + 1 < dayEvents.length) playIndex(activeIdx + 1, 0);
-});
+
+const SVG_PLAY = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>';
+const SVG_PAUSE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+
+function bindPlayerEvents(p) {
+  p.addEventListener('play', () => {
+    if (p === activePlayer) document.getElementById('playBtn').innerHTML = SVG_PAUSE;
+  });
+  p.addEventListener('pause', () => {
+    if (p === activePlayer) document.getElementById('playBtn').innerHTML = SVG_PLAY;
+  });
+  p.addEventListener('timeupdate', () => {
+    if (p === activePlayer && p.duration && p.duration - p.currentTime < 6) preloadNext(activeIdx);
+  });
+  p.addEventListener('ended', () => {
+    if (p !== activePlayer) return;
+    if (isContiguous(activeIdx, activeIdx + 1)) {
+      playIndex(activeIdx + 1, 0);
+    }
+  });
+}
+bindPlayerEvents(playerA);
+bindPlayerEvents(playerB);
+
+function syncTick() {
+  if (!userScrolling && !activePlayer.paused && activeIdx >= 0 && activeIdx < dayEvents.length) {
+    scrollToSec(dayEvents[activeIdx].start_sec + activePlayer.currentTime);
+  }
+  requestAnimationFrame(syncTick);
+}
+requestAnimationFrame(syncTick);
+
+window.addEventListener('resize', () => setZoomIdx(zoomIdx));
 
 async function loadDay() {
   const date = document.getElementById('datePick').value;
@@ -1247,19 +1479,16 @@ async function loadDay() {
   dayEvents = d.events.slice().reverse();
   document.getElementById('clipLabel').textContent = dayEvents.length + ' clips';
   activeIdx = -1;
-  renderRuler();
-  renderClips();
+  setZoomIdx(zoomIdx);
   if (dayEvents.length) {
     playIndex(dayEvents.length - 1, 0);
   } else {
-    player.removeAttribute('src');
-    document.getElementById('emptyMsg').style.display = 'block';
+    showNoFootage('No clips for this date');
   }
 }
 
 const bdStr = new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Dhaka'}).format(new Date());
 document.getElementById('datePick').value = bdStr;
-setZoom(4);
 loadDay();
 </script>
 </body>

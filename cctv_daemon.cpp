@@ -25,17 +25,17 @@ static constexpr int HEIGHT = 1080;
 static constexpr size_t Y_SIZE = WIDTH * HEIGHT;
 static constexpr size_t FRAME_SIZE = WIDTH * HEIGHT * 3 / 2;
 static constexpr int PRE_BUFFER_FRAMES = 30;
-static constexpr int EXTENDED_FRAMES = 30 * 15;               // 30s segments @ 15fps
 static constexpr int MOTION_STEP = 16;
 static constexpr int PIXEL_DIFF_THRESH = 25;
 
-enum RecState { STATE_IDLE = 0, STATE_ALERT_CLIP = 1, STATE_EXTENDED = 2 };
+enum RecState { STATE_IDLE = 0, STATE_RECORDING = 1 };
 
 static std::atomic<bool> running{true};
 static std::atomic<bool> needs_update{false};
 static std::atomic<bool> snap_requested{false};
 static std::atomic<bool> reload_cfg{false};
-static std::atomic<int> alert_frames{150};
+static std::atomic<int> chunk_seconds{30};                    // 30s wall-clock chunks
+static std::atomic<int> alert_cooldown_sec{600};              // 10m alert cooldown
 static std::atomic<double> motion_ratio_thresh{0.025};
 static std::atomic<int> camera_id{0};
 static std::atomic<bool> flash_on{false};
@@ -52,7 +52,7 @@ static int ring_count = 0;
 static std::vector<uint8_t> cur_sample;
 static std::vector<uint8_t> prev_sample;
 static RecState rec_state = STATE_IDLE;
-static int frames_remaining = 0;
+static time_t chunk_start_time = 0;
 static bool motion_during_extended = false;
 static int idle_skip = 0;
 
@@ -88,7 +88,15 @@ static void load_config() {
         auto colon = s.find(':', pos);
         if (colon != std::string::npos) {
             int sec = std::atoi(s.c_str() + colon + 1);
-            if (sec >= 3 && sec <= 60) alert_frames = sec * 15;
+            if (sec >= 5 && sec <= 120) chunk_seconds = sec;
+        }
+    }
+    auto apos = s.find("\"alert_cooldown_seconds\"");
+    if (apos != std::string::npos) {
+        auto colon = s.find(':', apos);
+        if (colon != std::string::npos) {
+            int cd = std::atoi(s.c_str() + colon + 1);
+            if (cd >= 0 && cd <= 3600) alert_cooldown_sec = cd;
         }
     }
     auto cpos = s.find("\"camera_id\"");
@@ -314,35 +322,27 @@ void on_preview(void* data, uint32_t data_size, void*) {
     };
 
     static std::string active_clip;
+    static bool send_this_chunk = false;
+    static int quiet_chunks = 0;
+    static time_t last_alert_time = 0;
+    time_t now = time(nullptr);
 
-    if (rec_state == STATE_ALERT_CLIP) {
-        bool done = (--frames_remaining <= 0);
-        push_frame(false, done, "", done ? active_clip : "", bytes);
-        if (done) {
-            active_clip = make_clip_path("event");
-            push_frame(true, false, active_clip, "", nullptr);
-            rec_state = STATE_EXTENDED;
-            frames_remaining = EXTENDED_FRAMES;
-            motion_during_extended = false;
-        }
-        rec_cv.notify_one();
-        return;
-    }
-
-    if (rec_state == STATE_EXTENDED) {
+    if (rec_state == STATE_RECORDING) {
         if (++idle_skip >= 3) {
             idle_skip = 0;
             sample_y_into(bytes, cur_sample);
             if (detect_motion(cur_sample)) motion_during_extended = true;
         }
-        bool done = (--frames_remaining <= 0);
-        push_frame(false, done, "", "", bytes);
+        bool done = (now - chunk_start_time >= chunk_seconds.load());
+        push_frame(false, done, "", (done && send_this_chunk) ? active_clip : "", bytes);
         if (done) {
-            if (motion_during_extended) {
+            if (motion_during_extended || quiet_chunks < 1) {
+                quiet_chunks = motion_during_extended ? 0 : (quiet_chunks + 1);
                 active_clip = make_clip_path("event");
                 push_frame(true, false, active_clip, "", nullptr);
-                frames_remaining = EXTENDED_FRAMES;
+                chunk_start_time = now;
                 motion_during_extended = false;
+                send_this_chunk = false;
             } else {
                 rec_state = STATE_IDLE;
             }
@@ -361,7 +361,14 @@ void on_preview(void* data, uint32_t data_size, void*) {
 
     sample_y_into(bytes, cur_sample);
     if (detect_motion(cur_sample)) {
-        active_clip = make_clip_path("alert");
+        bool allow_alert = (now - last_alert_time >= alert_cooldown_sec.load());
+        if (allow_alert) {
+            last_alert_time = now;
+            std::thread([]() {
+                (void)system("python3 /home/phablet/cam/notify.py --alert");
+            }).detach();
+        }
+        active_clip = make_clip_path(allow_alert ? "alert" : "event");
         int start = (ring_head - ring_count + PRE_BUFFER_FRAMES) % PRE_BUFFER_FRAMES;
         for (int i = 0; i < ring_count; ++i) {
             int idx = (start + i) % PRE_BUFFER_FRAMES;
@@ -369,8 +376,11 @@ void on_preview(void* data, uint32_t data_size, void*) {
         }
         ring_count = 0;
         ring_head = 0;
-        rec_state = STATE_ALERT_CLIP;
-        frames_remaining = alert_frames.load();
+        rec_state = STATE_RECORDING;
+        chunk_start_time = now;
+        motion_during_extended = false;
+        quiet_chunks = 0;
+        send_this_chunk = allow_alert;
         rec_cv.notify_one();
     }
 }

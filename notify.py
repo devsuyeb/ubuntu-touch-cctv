@@ -74,15 +74,26 @@ def send_telegram_video(bot_token: str, chat_id: str, video_path: Path) -> bool:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("Usage: notify.py <mp4_path>")
+        print("Usage: notify.py [--alert | <mp4_path>]")
         return 1
+
+    cfg = json.loads(CONFIG_PATH.read_text())
+    if sys.argv[1] == "--alert":
+        import urllib.parse
+        ts = datetime.now(BD_TZ).strftime("%Y-%m-%d %I:%M:%S %p")
+        msg = f"Motion detected! ({ts})\nRecording clip..."
+        data = urllib.parse.urlencode({"chat_id": cfg["chat_id"], "text": msg}).encode()
+        try:
+            urllib.request.urlopen(f"https://api.telegram.org/bot{cfg['bot_token']}/sendMessage", data=data, timeout=15)
+        except Exception as e:
+            print("Alert error:", e)
+            return 1
+        return 0
 
     video_path = Path(sys.argv[1])
     if not video_path.exists():
         print(f"File not found: {video_path}")
         return 1
-
-    cfg = json.loads(CONFIG_PATH.read_text())
     upload_path = video_path
     tmp_path = None
     if video_path.stat().st_size > 48 * 1024 * 1024:
